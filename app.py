@@ -59,7 +59,13 @@ def detect_lanes(frame, old_lanes):
 
     if lines is not None:
         for item in lines:
-            x1, y1, x2, y2 = item[0]
+            # OpenCV may return Hough lines as (N, 1, 4) or (N, 4).
+            # Flatten each detected line so both formats are handled safely.
+            coordinates = np.asarray(item).reshape(-1)
+            if coordinates.size < 4:
+                continue
+
+            x1, y1, x2, y2 = map(int, coordinates[:4])
 
             if abs(y2 - y1) < 20:
                 continue
