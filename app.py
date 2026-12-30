@@ -2,11 +2,15 @@
 import streamlit as st
 import cv2
 import numpy as np
+import onnxruntime as ort
 import tempfile
 import os
 import subprocess
 import imageio_ffmpeg
 from ultralytics import YOLO
+
+
+# ---------------- STREAMLIT SETTINGS ----------------
 
 st.set_page_config(
     page_title="Smart Lane & Vehicle Detection",
@@ -15,200 +19,130 @@ st.set_page_config(
 )
 
 st.title("🚗 Smart Lane & Vehicle Detection System")
-st.caption("YOLO11 | ByteTrack | Computer Vision | Lane Analysis")
+st.caption("U-Net Lane Segmentation | YOLO11 | ByteTrack")
+
+
+# ---------------- MODEL LOADING ----------------
 
 @st.cache_resource
-def load_model():
+def load_yolo_model():
     return YOLO("yolo11n.pt")
 
 
-# ---------------- LANE DETECTION ----------------
-
-def detect_lanes(frame, old_lanes):
-    h, w = frame.shape[:2]
-
-    y_bottom = int(h * 0.98)
-    y_top = int(h * 0.58)
-
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blur, 50, 150)
-
-    roi = np.array([[
-        (int(w * 0.04), h),
-        (int(w * 0.38), y_top),
-        (int(w * 0.62), y_top),
-        (int(w * 0.98), h)
-    ]], dtype=np.int32)
-
-    mask = np.zeros_like(edges)
-    cv2.fillPoly(mask, roi, 255)
-    edges = cv2.bitwise_and(edges, mask)
-
-    lines = cv2.HoughLinesP(
-        edges,
-        1,
-        np.pi / 180,
-        threshold=55,
-        minLineLength=65,
-        maxLineGap=100
+@st.cache_resource
+def load_lane_model():
+    return ort.InferenceSession(
+        "lane_unet_int8.onnx",
+        providers=["CPUExecutionProvider"]
     )
 
-    left_candidates = []
-    right_candidates = []
 
-    if lines is not None:
-        for item in lines:
-            # OpenCV may return Hough lines as (N, 1, 4) or (N, 4).
-            # Flatten each detected line so both formats are handled safely.
-            coordinates = np.asarray(item).reshape(-1)
-            if coordinates.size < 4:
-                continue
+# ---------------- U-NET LANE DETECTION ----------------
 
-            x1, y1, x2, y2 = map(int, coordinates[:4])
+def detect_lanes(frame, session):
 
-            if abs(y2 - y1) < 20:
-                continue
+    height, width = frame.shape[:2]
 
-            slope = (x2 - x1) / (y2 - y1)
-            length = np.hypot(x2 - x1, y2 - y1)
+    # Same preprocessing as the successful standalone test.
+    resized = cv2.resize(frame, (512, 288))
 
-            bottom_x = x1 + slope * (y_bottom - y1)
-            top_x = x1 + slope * (y_top - y1)
+    rgb = cv2.cvtColor(
+        resized,
+        cv2.COLOR_BGR2RGB
+    )
 
-            if not (0 <= bottom_x < w and 0 <= top_x < w):
-                continue
+    image = rgb.astype(np.float32) / 255.0
 
-            if slope < -0.15 and bottom_x < w * 0.65:
-                left_candidates.append(
-                    (bottom_x, top_x, length)
-                )
+    image = np.transpose(
+        image,
+        (2, 0, 1)
+    )
 
-            elif slope > 0.15 and bottom_x > w * 0.35:
-                right_candidates.append(
-                    (bottom_x, top_x, length)
-                )
+    image = np.expand_dims(image, axis=0)
 
-    def weighted_average(candidates):
-        if not candidates:
-            return None
+    input_name = session.get_inputs()[0].name
+    output_name = session.get_outputs()[0].name
 
-        weights = np.array([c[2] for c in candidates])
-        bottom = np.array([c[0] for c in candidates])
-        top = np.array([c[1] for c in candidates])
+    prediction = session.run(
+        [output_name],
+        {input_name: image}
+    )[0]
 
-        return (
-            int(np.average(bottom, weights=weights)),
-            int(np.average(top, weights=weights))
+    # Five-class segmentation output.
+    mask = np.argmax(
+        prediction[0],
+        axis=0
+    ).astype(np.uint8)
+
+    mask = cv2.resize(
+        mask,
+        (width, height),
+        interpolation=cv2.INTER_NEAREST
+    )
+
+    # Preserve the exact colours used in the successful test.
+    overlay = frame.copy()
+
+    overlay[mask == 2] = (0, 255, 0)
+    overlay[mask == 3] = (0, 165, 255)
+
+    result = cv2.addWeighted(
+        frame,
+        0.65,
+        overlay,
+        0.35,
+        0
+    )
+
+    # Return segmentation mask for vehicle classification.
+    return result, mask
+
+
+# ---------------- LANE POSITION ESTIMATION ----------------
+
+def get_boundary_x(mask, class_id, y):
+
+    height, width = mask.shape
+
+    y = max(0, min(int(y), height - 1))
+
+    # Search around the vehicle's bottom position.
+    # Expand the search if a vehicle hides the lane marking.
+    search_sizes = [
+        max(10, int(height * 0.015)),
+        max(20, int(height * 0.04)),
+        max(35, int(height * 0.08)),
+        max(50, int(height * 0.14))
+    ]
+
+    for radius in search_sizes:
+
+        top = max(0, y - radius)
+        bottom = min(height, y + radius + 1)
+
+        rows, columns = np.where(
+            mask[top:bottom] == class_id
         )
 
-    new_left = weighted_average(left_candidates)
-    new_right = weighted_average(right_candidates)
+        if len(columns) >= 3:
+            return int(np.median(columns))
 
-    old_left, old_right = old_lanes
-
-    # Check that boundaries form a realistic lane corridor
-    valid = False
-
-    if new_left is not None and new_right is not None:
-        bottom_gap = new_right[0] - new_left[0]
-        top_gap = new_right[1] - new_left[1]
-
-        valid = (
-            w * 0.22 < bottom_gap < w * 0.85
-            and w * 0.04 < top_gap < w * 0.55
-            and new_left[1] < new_right[1]
-        )
-
-    if valid:
-        if old_left is not None:
-            new_left = (
-                int(0.80 * old_left[0] + 0.20 * new_left[0]),
-                int(0.80 * old_left[1] + 0.20 * new_left[1])
-            )
-
-        if old_right is not None:
-            new_right = (
-                int(0.80 * old_right[0] + 0.20 * new_right[0]),
-                int(0.80 * old_right[1] + 0.20 * new_right[1])
-            )
-
-        if (
-            new_left[0] >= new_right[0]
-            or new_left[1] >= new_right[1]
-        ):
-            new_left, new_right = old_left, old_right
-
-    else:
-        new_left, new_right = old_left, old_right
-
-    # Draw boundaries only when both are available
-    if new_left is not None and new_right is not None:
-
-        polygon = np.array([[
-            (new_left[0], y_bottom),
-            (new_left[1], y_top),
-            (new_right[1], y_top),
-            (new_right[0], y_bottom)
-        ]], dtype=np.int32)
-
-        overlay = frame.copy()
-        cv2.fillPoly(overlay, polygon, (0, 160, 0))
-        frame = cv2.addWeighted(
-            overlay, 0.10, frame, 0.90, 0
-        )
-
-        cv2.line(
-            frame,
-            (new_left[0], y_bottom),
-            (new_left[1], y_top),
-            (0, 255, 0), 5
-        )
-
-        cv2.line(
-            frame,
-            (new_right[0], y_bottom),
-            (new_right[1], y_top),
-            (0, 255, 0), 5
-        )
-
-        center_bottom = (new_left[0] + new_right[0]) // 2
-        center_top = (new_left[1] + new_right[1]) // 2
-
-        cv2.line(
-            frame,
-            (center_bottom, y_bottom),
-            (center_top, y_top),
-            (255, 200, 0), 2
-        )
-
-    return frame, [new_left, new_right]
+    return None
 
 
-# ---------------- LANE CLASSIFICATION ----------------
+def classify_position(center_x, bottom_y, mask):
 
-def get_line_x(line, y, height):
-    if line is None:
-        return None
+    # Model classes:
+    # 2 = ego-left boundary
+    # 3 = ego-right boundary
 
-    y_bottom = int(height * 0.98)
-    y_top = int(height * 0.58)
+    left_x = get_boundary_x(mask, 2, bottom_y)
+    right_x = get_boundary_x(mask, 3, bottom_y)
 
-    ratio = (y - y_top) / (y_bottom - y_top)
-
-    return int(line[1] + ratio * (line[0] - line[1]))
-
-
-def classify_position(center_x, bottom_y, lanes, height):
-    left, right = lanes
-
-    if left is None or right is None:
+    if left_x is None or right_x is None:
         return "UNKNOWN"
 
-    left_x = get_line_x(left, bottom_y, height)
-    right_x = get_line_x(right, bottom_y, height)
-
-    if left_x is None or right_x is None or left_x >= right_x:
+    if left_x >= right_x:
         return "UNKNOWN"
 
     if center_x < left_x:
@@ -220,27 +154,32 @@ def classify_position(center_x, bottom_y, lanes, height):
     return "CENTER LANE"
 
 
-# ---------------- LABEL DRAWING ----------------
+# ---------------- VEHICLE LABEL DRAWING ----------------
 
 def draw_vehicle_label(frame, x1, y1, label, occupied):
-    h, w = frame.shape[:2]
+
+    height, width = frame.shape[:2]
 
     font = cv2.FONT_HERSHEY_SIMPLEX
     scale = 0.48
     thickness = 1
 
     (tw, th), _ = cv2.getTextSize(
-        label, font, scale, thickness
+        label,
+        font,
+        scale,
+        thickness
     )
 
-    x = max(0, min(x1, w - tw - 8))
+    x = max(0, min(x1, width - tw - 8))
     y = max(th + 8, y1 - 8)
 
-    # Move labels upward to reduce overlap
     for _ in range(8):
+
         collision = False
 
         for ox, oy, ow, oh in occupied:
+
             if (
                 x < ox + ow
                 and x + tw + 8 > ox
@@ -253,8 +192,7 @@ def draw_vehicle_label(frame, x1, y1, label, occupied):
         if not collision:
             break
 
-        y -= th + 9
-        y = max(th + 8, y)
+        y = max(th + 8, y - th - 9)
 
     cv2.rectangle(
         frame,
@@ -275,10 +213,12 @@ def draw_vehicle_label(frame, x1, y1, label, occupied):
         cv2.LINE_AA
     )
 
-    occupied.append((x, y - th - 6, tw + 8, th + 9))
+    occupied.append(
+        (x, y - th - 6, tw + 8, th + 9)
+    )
 
 
-# ---------------- STREAMLIT ----------------
+# ---------------- STREAMLIT INTERFACE ----------------
 
 uploaded = st.file_uploader(
     "Upload road video",
@@ -286,71 +226,109 @@ uploaded = st.file_uploader(
 )
 
 confidence = st.slider(
-    "Detection confidence",
-    0.10, 0.90, 0.35, 0.05
+    "Vehicle detection confidence",
+    0.10,
+    0.90,
+    0.35,
+    0.05
 )
+
 
 if uploaded is not None:
 
     if st.button("🚀 Process Video", type="primary"):
 
-        model = load_model()
+        input_path = None
+        raw_path = None
+        final_path = None
 
-        input_file = tempfile.NamedTemporaryFile(
-            delete=False, suffix=".mp4"
-        )
-        input_file.write(uploaded.read())
-        input_file.close()
-
-        raw_file = tempfile.NamedTemporaryFile(
-            delete=False, suffix=".mp4"
-        )
-        raw_file.close()
-
-        final_file = tempfile.NamedTemporaryFile(
-            delete=False, suffix=".mp4"
-        )
-        final_file.close()
-
-        cap = cv2.VideoCapture(input_file.name)
-
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        if not fps or fps <= 0:
-            fps = 25
-
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-        writer = cv2.VideoWriter(
-            raw_file.name,
-            cv2.VideoWriter_fourcc(*"mp4v"),
-            fps,
-            (width, height)
-        )
-
-        previous_lanes = [None, None]
-
-        vehicle_classes = {
-            2: "Car",
-            3: "Motorcycle",
-            5: "Bus",
-            7: "Truck"
-        }
-
-        unique_vehicles = {}
-        lane_counts = {
-            "LEFT LANE": 0,
-            "CENTER LANE": 0,
-            "RIGHT LANE": 0,
-            "UNKNOWN": 0
-        }
-
-        progress = st.progress(0)
-        status = st.empty()
-        frame_number = 0
+        cap = None
+        writer = None
 
         try:
+
+            status = st.empty()
+
+            status.write("Loading U-Net and YOLO11 models...")
+
+            lane_model = load_lane_model()
+            vehicle_model = load_yolo_model()
+
+            # Save uploaded video.
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=".mp4"
+            ) as temp:
+
+                temp.write(uploaded.getvalue())
+                input_path = temp.name
+
+            raw_file = tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=".mp4"
+            )
+            raw_path = raw_file.name
+            raw_file.close()
+
+            final_file = tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=".mp4"
+            )
+            final_path = final_file.name
+            final_file.close()
+
+            cap = cv2.VideoCapture(input_path)
+
+            if not cap.isOpened():
+                raise RuntimeError("Could not open uploaded video.")
+
+            fps = cap.get(cv2.CAP_PROP_FPS)
+
+            if not fps or fps <= 0:
+                fps = 25
+
+            width = int(
+                cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+            )
+
+            height = int(
+                cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+            )
+
+            total_frames = int(
+                cap.get(cv2.CAP_PROP_FRAME_COUNT)
+            )
+
+            if width <= 0 or height <= 0:
+                raise RuntimeError("Invalid video dimensions.")
+
+            writer = cv2.VideoWriter(
+                raw_path,
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                fps,
+                (width, height)
+            )
+
+            if not writer.isOpened():
+                raise RuntimeError("Could not create output video.")
+
+            vehicle_classes = {
+                2: "Car",
+                3: "Motorcycle",
+                5: "Bus",
+                7: "Truck"
+            }
+
+            unique_vehicles = {}
+
+            progress = st.progress(0)
+
+            frame_number = 0
+
+            status.write("Processing road video...")
+
+            # ---------------- FRAME PROCESSING ----------------
+
             while cap.isOpened():
 
                 success, frame = cap.read()
@@ -360,11 +338,14 @@ if uploaded is not None:
 
                 frame_number += 1
 
-                frame, previous_lanes = detect_lanes(
-                    frame, previous_lanes
+                # U-Net lane segmentation.
+                frame, lane_mask = detect_lanes(
+                    frame,
+                    lane_model
                 )
 
-                result = model.track(
+                # YOLO11 vehicle detection and ByteTrack.
+                result = vehicle_model.track(
                     frame,
                     persist=True,
                     tracker="bytetrack.yaml",
@@ -386,7 +367,8 @@ if uploaded is not None:
                         vehicle_type = vehicle_classes[class_id]
 
                         x1, y1, x2, y2 = map(
-                            int, box.xyxy[0].tolist()
+                            int,
+                            box.xyxy[0].tolist()
                         )
 
                         center_x = (x1 + x2) // 2
@@ -395,18 +377,17 @@ if uploaded is not None:
                         position = classify_position(
                             center_x,
                             bottom_y,
-                            previous_lanes,
-                            height
+                            lane_mask
                         )
 
+                        track_id = None
+
                         if result.boxes.id is not None:
+
                             track_id = int(
                                 result.boxes.id[i].item()
                             )
-                        else:
-                            track_id = None
 
-                        if track_id is not None:
                             unique_vehicles[track_id] = vehicle_type
 
                         label_id = (
@@ -416,7 +397,9 @@ if uploaded is not None:
                         )
 
                         label = (
-                            f"{label_id} | {vehicle_type} | {position}"
+                            f"{label_id} | "
+                            f"{vehicle_type} | "
+                            f"{position}"
                         )
 
                         cv2.rectangle(
@@ -443,16 +426,19 @@ if uploaded is not None:
                             -1
                         )
 
-                # Count unique vehicles by class
+                # Count unique tracked vehicles.
                 class_counts = {
                     name: list(unique_vehicles.values()).count(name)
                     for name in vehicle_classes.values()
                 }
 
-                # Video dashboard
+                # Video dashboard.
                 cv2.rectangle(
-                    frame, (10, 10), (310, 95),
-                    (20, 20, 20), -1
+                    frame,
+                    (10, 10),
+                    (330, 105),
+                    (20, 20, 20),
+                    -1
                 )
 
                 cv2.putText(
@@ -477,17 +463,18 @@ if uploaded is not None:
 
                 cv2.putText(
                     frame,
-                    "GREEN: LANE BOUNDARIES",
-                    (20, 85),
+                    "GREEN: LEFT | ORANGE: RIGHT",
+                    (20, 90),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.40,
-                    (0, 255, 0),
+                    0.43,
+                    (255, 255, 255),
                     1
                 )
 
                 writer.write(frame)
 
                 if total_frames > 0:
+
                     progress.progress(
                         min(frame_number / total_frames, 1.0)
                     )
@@ -496,39 +483,52 @@ if uploaded is not None:
                     f"Processing frame {frame_number} / {total_frames}"
                 )
 
-        finally:
             cap.release()
+            cap = None
+
             writer.release()
+            writer = None
 
-        status.write("Preparing browser-compatible video...")
+            # ---------------- VIDEO CONVERSION ----------------
 
-        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            status.write("Preparing browser-compatible video...")
 
-        command = [
-            ffmpeg, "-y",
-            "-i", raw_file.name,
-            "-an",
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            final_file.name
-        ]
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
 
-        conversion = subprocess.run(
-            command,
-            capture_output=True,
-            text=True
-        )
+            command = [
+                ffmpeg,
+                "-y",
+                "-i", raw_path,
+                "-an",
+                "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                final_path
+            ]
 
-        if conversion.returncode == 0:
+            conversion = subprocess.run(
+                command,
+                capture_output=True,
+                text=True
+            )
 
-            with open(final_file.name, "rb") as f:
-                video_bytes = f.read()
+            if conversion.returncode != 0:
+                raise RuntimeError(
+                    "Video conversion failed:\n" +
+                    conversion.stderr[-2000:]
+                )
+
+            with open(final_path, "rb") as file:
+                video_bytes = file.read()
 
             st.success("Video processing completed!")
 
             st.subheader("📹 Processed Video")
-            st.video(video_bytes, format="video/mp4")
+
+            st.video(
+                video_bytes,
+                format="video/mp4"
+            )
 
             st.download_button(
                 "⬇️ Download Processed Video",
@@ -537,13 +537,27 @@ if uploaded is not None:
                 "video/mp4"
             )
 
+            # ---------------- DASHBOARD ----------------
+
             st.subheader("📊 Detection Dashboard")
 
             c1, c2, c3, c4 = st.columns(4)
 
-            c1.metric("Unique vehicles", len(unique_vehicles))
-            c2.metric("Cars", class_counts["Car"])
-            c3.metric("Motorcycles", class_counts["Motorcycle"])
+            c1.metric(
+                "Unique vehicles",
+                len(unique_vehicles)
+            )
+
+            c2.metric(
+                "Cars",
+                class_counts["Car"]
+            )
+
+            c3.metric(
+                "Motorcycles",
+                class_counts["Motorcycle"]
+            )
+
             c4.metric(
                 "Buses + Trucks",
                 class_counts["Bus"] + class_counts["Truck"]
@@ -552,18 +566,34 @@ if uploaded is not None:
             st.bar_chart(class_counts)
 
             st.info(
-                "Lane positions are estimates from the visible road "
-                "boundaries. They are not calibrated driving or safety measurements."
+                "Lane markings are segmented by the pretrained "
+                "U-Net model. Vehicle lane positions are estimates "
+                "based on the detected ego-lane boundaries."
             )
 
-        else:
-            st.error("Video conversion failed.")
-            st.code(conversion.stderr[-2000:])
+            status.success("All processing completed.")
 
-        for path in [
-            input_file.name,
-            raw_file.name,
-            final_file.name
-        ]:
-            if os.path.exists(path):
-                os.remove(path)
+        except Exception as error:
+
+            st.error("Processing failed.")
+            st.exception(error)
+
+        finally:
+
+            if cap is not None:
+                cap.release()
+
+            if writer is not None:
+                writer.release()
+
+            for path in [
+                input_path,
+                raw_path,
+                final_path
+            ]:
+
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
